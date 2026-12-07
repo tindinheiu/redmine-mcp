@@ -1,6 +1,13 @@
 import axios from "axios";
 import * as dotenv from "dotenv";
 import { RedmineProject, RedmineIssue, StatusChange, MOCK_PROJECTS, MOCK_ISSUES } from "./mock-data";
+import {
+  buildMonthCalendar,
+  groupIssuesByProjectAndStory,
+  isIssueActiveInMonth,
+  MonthDayInfo,
+  MonthlyProjectGroup,
+} from "./monthly-report";
 // Mute console.log during dotenv.config() to prevent polluting stdout in MCP stdio transport
 const originalLog = console.log;
 console.log = (...args: any[]) => {
@@ -284,6 +291,194 @@ export async function createIssue(issueData: {
   } catch (error: any) {
     console.error("[RedmineClient] Error creating issue:", error.message);
     throw new Error(`Failed to create issue in Redmine: ${error.message}`);
+  }
+}
+
+export interface MonthlyTasksResult {
+  year: number;
+  month: number;
+  assignedTo: string;
+  mockMode: boolean;
+  totalIssues: number;
+  workingDaysCount: number;
+  calendar: MonthDayInfo[];
+  projects: MonthlyProjectGroup[];
+}
+
+function mapRawIssue(issue: any): RedmineIssue {
+  return {
+    id: issue.id,
+    project: issue.project,
+    tracker: issue.tracker,
+    status: issue.status,
+    priority: issue.priority,
+    subject: issue.subject,
+    description: issue.description || "",
+    start_date: issue.start_date || "",
+    due_date: issue.due_date || "",
+    done_ratio: issue.done_ratio || 0,
+    estimated_hours: issue.estimated_hours || null,
+    assigned_to: issue.assigned_to,
+    parent: issue.parent,
+    fixed_version: issue.fixed_version,
+    created_on: issue.created_on,
+    updated_on: issue.updated_on,
+    closed_on: issue.closed_on ?? null,
+    spent_hours: issue.spent_hours ?? null,
+  };
+}
+
+/**
+ * Thực thi các tác vụ async theo lô giới hạn concurrency để tránh quá tải Redmine API.
+ */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return results;
+}
+
+/**
+ * Lấy toàn bộ task được giao trong một tháng (gom nhóm theo Project -> Parent Story),
+ * kèm lịch các ngày làm việc / cuối tuần để AI phân tích và điền báo cáo tháng.
+ */
+export async function getMonthlyTasks(params: {
+  year: number;
+  month: number;
+  assignedTo?: string;
+  includeDetails?: boolean;
+}): Promise<MonthlyTasksResult> {
+  const { year, month, assignedTo = "me", includeDetails = false } = params;
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+    throw new Error(`Invalid year: ${year}. Expected integer between 2000 and 2100.`);
+  }
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw new Error(`Invalid month: ${month}. Expected integer between 1 and 12.`);
+  }
+
+  const { days, workingDaysCount, monthStartIso, monthEndIso } = buildMonthCalendar(year, month);
+
+  if (isMockMode()) {
+    console.warn(`[RedmineClient] Running in MOCK MODE: returning mock tasks for ${month}/${year}.`);
+    const parentLookup = new Map<number, RedmineIssue>(inMemoryIssues.map((i) => [i.id, i]));
+    const matched = inMemoryIssues.filter((i) => isIssueActiveInMonth(i, monthStartIso, monthEndIso));
+    const issues = matched.length > 0 ? matched : inMemoryIssues;
+    return {
+      year,
+      month,
+      assignedTo,
+      mockMode: true,
+      totalIssues: issues.length,
+      workingDaysCount,
+      calendar: days,
+      projects: groupIssuesByProjectAndStory(issues, parentLookup),
+    };
+  }
+
+  try {
+    // Phân trang theo updated_on:desc và dừng sớm ngay khi updated_on < đầu tháng cần báo cáo
+    const candidates: RedmineIssue[] = [];
+    const seenIds = new Set<number>();
+    let offset = 0;
+
+    while (true) {
+      const queryParams: Record<string, any> = {
+        status_id: "*",
+        sort: "updated_on:desc",
+        limit: 100,
+        offset,
+      };
+      if (assignedTo && assignedTo !== "*" && assignedTo !== "all") {
+        queryParams.assigned_to_id = assignedTo;
+      }
+
+      const response = await client.get("/issues.json", { params: queryParams });
+      const rawIssues: any[] = response.data.issues ?? [];
+      const totalCount: number = response.data.total_count ?? 0;
+      if (rawIssues.length === 0) break;
+
+      let reachedOlderThanMonth = false;
+      for (const raw of rawIssues) {
+        const mapped = mapRawIssue(raw);
+        if (mapped.updated_on && mapped.updated_on.slice(0, 10) < monthStartIso) {
+          reachedOlderThanMonth = true;
+          break;
+        }
+        // Loại bỏ issue tạo sau tháng cần báo cáo
+        if (mapped.created_on && mapped.created_on.slice(0, 10) > monthEndIso) {
+          continue;
+        }
+        if (!seenIds.has(mapped.id)) {
+          seenIds.add(mapped.id);
+          candidates.push(mapped);
+        }
+      }
+
+      offset += rawIssues.length;
+      if (reachedOlderThanMonth || offset >= totalCount) break;
+    }
+
+    let monthlyIssues: RedmineIssue[];
+    if (includeDetails) {
+      const detailed = await mapWithConcurrency(candidates, 5, async (issue) => {
+        try {
+          return await getIssueDetails(issue.id);
+        } catch {
+          return issue;
+        }
+      });
+      monthlyIssues = detailed.filter((i) => isIssueActiveInMonth(i, monthStartIso, monthEndIso));
+    } else {
+      monthlyIssues = candidates.filter((i) => isIssueActiveInMonth(i, monthStartIso, monthEndIso));
+    }
+
+    // Lấy bổ sung thông tin User Story cha nếu cha không nằm trong danh sách tháng
+    const parentLookup = new Map<number, RedmineIssue>(candidates.map((i) => [i.id, i]));
+    const missingParentIds = Array.from(
+      new Set(
+        monthlyIssues
+          .map((i) => i.parent?.id)
+          .filter((pid): pid is number => typeof pid === "number" && !parentLookup.has(pid))
+      )
+    );
+
+    if (missingParentIds.length > 0) {
+      const parents = await mapWithConcurrency(missingParentIds, 5, async (pid) => {
+        try {
+          const res = await client.get(`/issues/${pid}.json`);
+          return mapRawIssue(res.data.issue);
+        } catch {
+          return null;
+        }
+      });
+      for (const p of parents) {
+        if (p) parentLookup.set(p.id, p);
+      }
+    }
+
+    return {
+      year,
+      month,
+      assignedTo,
+      mockMode: false,
+      totalIssues: monthlyIssues.length,
+      workingDaysCount,
+      calendar: days,
+      projects: groupIssuesByProjectAndStory(monthlyIssues, parentLookup),
+    };
+  } catch (error: any) {
+    console.error(`[RedmineClient] Error fetching monthly tasks (${month}/${year}):`, error.message);
+    throw new Error(`Failed to fetch monthly tasks for ${month}/${year}: ${error.message}`);
   }
 }
 

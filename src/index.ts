@@ -6,7 +6,7 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { getProjects, getProjectIssues, getIssueDetails, createIssue, updateIssue, isMockMode } from "./redmine-client";
+import { getProjects, getProjectIssues, getIssueDetails, createIssue, updateIssue, getMonthlyTasks, isMockMode } from "./redmine-client";
 
 const server = new Server(
   {
@@ -120,6 +120,32 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
           },
           required: ["projectId", "subject"],
+        },
+      },
+      {
+        name: "get_monthly_tasks",
+        description: "Aggregate all Redmine issues/tasks assigned to a user across all projects for a given month/year, grouped by project and parent User Story, along with the working-day calendar for monthly work report generation.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            year: {
+              type: "number",
+              description: "Target report year (e.g. 2026).",
+            },
+            month: {
+              type: "number",
+              description: "Target report month (1 to 12).",
+            },
+            assignedTo: {
+              type: "string",
+              description: "Redmine user ID or 'me' (default 'me', or 'all' for all assignees).",
+            },
+            includeDetails: {
+              type: "boolean",
+              description: "When true, fetches issue descriptions and status_history for deeper analysis (slower). Default: false.",
+            },
+          },
+          required: ["year", "month"],
         },
       },
       {
@@ -275,6 +301,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             {
               type: "text",
               text: `Subtask created successfully!\nID: #${newIssue.id}\nSubject: ${newIssue.subject}\nParent: #${args.parentIssueId}`,
+            },
+          ],
+        };
+      }
+
+      case "get_monthly_tasks": {
+        if (!args || typeof args.year !== "number" || typeof args.month !== "number") {
+          throw new McpError(ErrorCode.InvalidParams, "year and month must be numbers");
+        }
+        const result = await getMonthlyTasks({
+          year: args.year,
+          month: args.month,
+          assignedTo: typeof args.assignedTo === "string" ? args.assignedTo : "me",
+          includeDetails: typeof args.includeDetails === "boolean" ? args.includeDetails : false,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result, null, 2),
             },
           ],
         };

@@ -19,10 +19,12 @@ export interface RedmineIssue {
   estimated_hours: number | null;
   assigned_to?: { id: number; name: string };
   parent?: { id: number };
+  fixed_version?: { id: number; name: string };
   children?: Array<{ id: number; tracker: { name: string }; subject: string; status: { name: string } }>;
   tags?: string[];
   // Mốc thời gian thật của issue (chỉ có ở Real Mode)
   created_on?: string;
+  updated_on?: string;
   closed_on?: string | null;
   spent_hours?: number | null;
   // Lịch sử đổi trạng thái lấy từ journals (vd: kéo task sang Done)
